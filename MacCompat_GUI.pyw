@@ -34,7 +34,11 @@ class App(tk.Tk):
         for c, t, w in (("st", "الحالة", 70), ("name", "المكتبة", 330), ("note", "الملاحظة", 330)):
             self.deps.heading(c, text=t); self.deps.column(c, width=w, anchor="w")
         self.segs = tk.Text(nb, font=("Consolas", 10), wrap="none")
-        nb.add(self.deps, text="المكتبات المطلوبة"); nb.add(self.segs, text="المقاطع والتفاصيل")
+        self.syms = ttk.Treeview(nb, columns=("sym", "lib"), show="headings")
+        self.syms.heading("sym", text="الرمز المستورد"); self.syms.column("sym", width=330)
+        self.syms.heading("lib", text="من مكتبة"); self.syms.column("lib", width=400)
+        nb.add(self.deps, text="المكتبات المطلوبة"); nb.add(self.syms, text="الرموز المستوردة")
+        nb.add(self.segs, text="المقاطع والتفاصيل")
         self.after(100, lambda: None)
 
     def pick(self):
@@ -44,6 +48,7 @@ class App(tk.Tk):
     def load(self, path):
         self.path_lbl.config(text=path)
         self.deps.delete(*self.deps.get_children()); self.segs.delete("1.0", "end")
+        self.syms.delete(*self.syms.get_children())
         try:
             with open(path, "rb") as f: imgs = M.parse_file(f.read())
         except (M.MachOError, OSError) as ex:
@@ -55,6 +60,9 @@ class App(tk.Tk):
             st, note = B.classify(name)
             if ORDER.index(st) > ORDER.index(worst): worst = st
             self.deps.insert("", "end", values=(st, name, note))
+        for sym, ordn in img.undefined:
+            lib = img.dylibs[ordn - 1][1] if 1 <= ordn <= len(img.dylibs) else "?"
+            self.syms.insert("", "end", values=(sym, lib))
         if img.encrypted: worst = "vm"
         txt, col = VERDICT[worst]
         self.verdict.config(text=txt, fg=col)
