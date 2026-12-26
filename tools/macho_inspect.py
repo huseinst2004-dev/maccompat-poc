@@ -67,6 +67,7 @@ class Image:
     encrypted: bool = False       # cryptid != 0 -> FairPlay/App Store DRM
     fixups: str = "none"          # none | dyld_info | chained
     dyld_path: str = ""
+    undefined: list = field(default_factory=list)   # (symbol, lib_ordinal) imported symbols
     warnings: list = field(default_factory=list)
 
 
@@ -82,8 +83,45 @@ def _prot(p: int) -> str:
     return ("r" if p & 1 else "-") + ("w" if p & 2 else "-") + ("x" if p & 4 else "-")
 
 
+def _undefined_symbols(buf, base, e, is64, symoff, nsyms, stroff, strsize):
+    """Return [(name, lib_ordinal)] for undefined external symbols (the imports).
+
+    Offsets are relative to the start of this slice. Everything is bounds
+    checked: a lying header raises MachOError rather than reading garbage.
+    lib_ordinal: 1-based index into the dylib list; 0xFE = flat lookup,
+    0xFF = executable itself, 0 = self/unspecified.
+    """
+    esz = 16 if is64 else 12
+    if nsyms > 1_000_000 or base + symoff + nsyms * esz > len(buf):
+        raise MachOError("symbol table out of bounds")
+    if base + stroff + strsize > len(buf):
+        raise MachOError("string table out of bounds")
+    out = []
+    for i in range(nsyms):
+        strx, ntype, _nsect, ndesc = struct.unpack_from(e + "IBBH", buf, base + symoff + i * esz)
+        if ntype & 0xE0:               # N_STAB debug entry
+            continue
+        if (ntype & 0x0E) == 0 and (ntype & 1):      # N_UNDF | N_EXT
+            if strx >= strsize:
+                raise MachOError("symbol name offset outside string table")
+            s = base + stroff + strx
+            out.append((_cstr(buf[s: base + stroff + strsize]), (ndesc >> 8) & 0xFF))
+    return out
+
+
 def parse_thin(buf: bytes, base: int = 0) -> Image:
-    """Parse one thin Mach-O image located at buf[base:]."""
+    """Parse one thin Mach-O image located at buf[base:].
+
+    Any struct.error from a truncated/lying structure is reported as MachOError,
+    so callers only ever need to handle one exception type.
+    """
+    try:
+        return _parse_thin(buf, base)
+    except struct.error as ex:
+        raise MachOError(f"truncated or inconsistent structure: {ex}") from None
+
+
+def _parse_thin(buf: bytes, base: int) -> Image:
     if len(buf) - base < 28:
         raise MachOError("truncated: smaller than a mach_header")
     magic_le = struct.unpack_from("<I", buf, base)[0]
@@ -94,10 +132,12 @@ def parse_thin(buf: bytes, base: int = 0) -> Image:
     else:
         raise MachOError(f"bad magic 0x{magic_le:08X}")
     is64 = magic_le in (MH_MAGIC_64, MH_CIGAM_64)
+    hdr_size = 32 if is64 else 28
+    if len(buf) - base < hdr_size:
+        raise MachOError("truncated: smaller than a mach_header")
     hdr = "7I" if not is64 else "8I"
     vals = struct.unpack_from(e + hdr, buf, base)
     cputype, _sub, ftype, ncmds, sizeofcmds, flags = vals[1:7]
-    hdr_size = 32 if is64 else 28
     img = Image(arch=CPU_TYPES.get(cputype, f"cpu0x{cputype:X}"), cputype=cputype,
                 filetype=FILE_TYPES.get(ftype, f"type{ftype}"), bits=64 if is64 else 32,
                 big_endian=big, flags=flags)
@@ -144,6 +184,9 @@ def parse_thin(buf: bytes, base: int = 0) -> Image:
         elif cmd in (0x24, 0x25):                   # VERSION_MIN_*
             v = struct.unpack_from(e + "I", buf, body + 8)[0]
             img.platform = "macOS" if cmd == 0x24 else "iOS"; img.minos = _ver(v)
+        elif cmd == 0x2:                            # SYMTAB
+            symoff, nsyms, stroff, strsize = struct.unpack_from(e + "IIII", buf, body + 8)
+            img.undefined = _undefined_symbols(buf, base, e, is64, symoff, nsyms, stroff, strsize)
         elif cmd == 0x1D:
             img.has_code_signature = True
         elif cmd in (0x21, 0x2C):                   # ENCRYPTION_INFO(_64)
@@ -196,6 +239,9 @@ def report(imgs: list[Image]) -> str:
         for k, n, v in m.dylibs:
             L.append(f"   {k:<16} {n}  ({v})")
         for r in m.rpaths: L.append(f"   rpath {r}")
+        for sym, ordn in m.undefined:
+            lib = m.dylibs[ordn - 1][1] if 1 <= ordn <= len(m.dylibs) else "?"
+            L.append(f"   import {sym}  <- {lib}")
         for w in m.warnings: L.append(f"   WARNING: {w}")
     return "\n".join(L)
 

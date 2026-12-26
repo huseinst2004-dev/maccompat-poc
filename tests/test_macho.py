@@ -54,6 +54,42 @@ def test_rejects_garbage():
     try: M.parse_file(bytes(data)); raise AssertionError("accepted bad cmdsize")
     except M.MachOError: pass
 
+def symtab_image(nsyms_claimed=None, strx_bad=False):
+    strtab = b"\0_printf\0_main\0"
+    symoff = 32 + 24 + len(dylib("/usr/lib/libSystem.B.dylib"))
+    nl = struct.pack("<IBBHQ", 500 if strx_bad else 1, 0x01, 0, 0x0100, 0)    # undefined ext, ordinal 1
+    nl += struct.pack("<IBBHQ", 9, 0x0F, 1, 0, 0x1000)                       # defined ext (_main)
+    nl += struct.pack("<IBBHQ", 0, 0x24, 0, 0, 0)                            # N_STAB entry: skipped
+    stroff = symoff + len(nl)
+    st = struct.pack("<IIIIII", 0x2, 24, symoff, nsyms_claimed or 3, stroff, len(strtab))
+    cmds = [dylib("/usr/lib/libSystem.B.dylib"), st]
+    # layout: header | dylib cmd | symtab cmd | nlist | strtab
+    return build(cmds) + nl + strtab
+
+def test_undefined_symbols():
+    (m,) = M.parse_file(symtab_image())
+    assert m.undefined == [("_printf", 1)], m.undefined
+    assert M.report([m]).count("import _printf  <- /usr/lib/libSystem.B.dylib") == 1
+
+def test_symtab_bounds():
+    for bad in (symtab_image(nsyms_claimed=5000), symtab_image(strx_bad=True)):
+        try: M.parse_file(bad)
+        except M.MachOError: continue
+        raise AssertionError("accepted lying symbol table")
+
+def test_fuzz_never_crashes():
+    """Mutated inputs may be rejected (MachOError) but must never raise anything else."""
+    import random
+    rnd = random.Random(1234)
+    seeds = [symtab_image(), build([dylib("/usr/lib/libSystem.B.dylib")])]
+    for _ in range(3000):
+        data = bytearray(rnd.choice(seeds))
+        for _ in range(rnd.randint(1, 6)):
+            data[rnd.randrange(len(data))] = rnd.randrange(256)
+        if rnd.random() < 0.2: data = data[:rnd.randrange(len(data))]
+        try: M.parse_file(bytes(data))
+        except M.MachOError: pass
+
 if __name__ == "__main__":
     for n, f in list(globals().items()):
         if n.startswith("test_"): f(); print("PASS", n)
